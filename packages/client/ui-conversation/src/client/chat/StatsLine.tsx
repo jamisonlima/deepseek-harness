@@ -317,8 +317,10 @@ export const StatsLine = memo(function StatsLine({ useSession, useProjection, t 
     groups.push(t('stats.cost', { cost: formatCost(sessionCost(usage)) }))
   }
   const line = groups.join(' | ')
-  // The row elides with ellipsis when overlong; a delayed hover tooltip carries
-  // the full line, enabled only while content is actually clipped.
+  // Groups wrap as whole units (each span is nowrap), so a pair like
+  // "Input 1.2K tok · Output 300 tok" never splits across lines; the row
+  // wraps between groups instead. A delayed hover tooltip carries the full
+  // line, enabled only while content is actually clipped.
   const rootRef = useRef<HTMLDivElement | null>(null)
   const [truncated, setTruncated] = useState(false)
   useLayoutEffect(() => {
@@ -338,7 +340,7 @@ export const StatsLine = memo(function StatsLine({ useSession, useProjection, t 
         {groups.map((group, i) => (
           <Fragment key={group}>
             {i > 0 && <><span className={css.sep} aria-hidden>|</span>{' '}</>}
-            <span>{group}</span>
+            <span className={css.group}>{group}</span>
           </Fragment>
         ))}
       </div>
