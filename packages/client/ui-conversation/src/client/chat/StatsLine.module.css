@@ -1,11 +1,11 @@
 /* Session stats row: 12/20 tertiary text under the flow, aligned to the
-   shared message column axis (--dsh-chat-content-width). Grows to the full
-   composer width and wraps so the whole line is always visible — no ellipsis. */
+   shared message column axis (--dsh-chat-content-width). Capped to that
+   column and wraps so the whole line is always visible — no ellipsis. */
 
 .root {
   display: block;
   text-align: center;
-  max-width: none;
+  max-width: var(--dsh-chat-content-width);
   width: 100%;
   margin: 0 auto;
   box-sizing: border-box;
