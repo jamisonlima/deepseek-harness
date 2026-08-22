@@ -12,7 +12,7 @@ import { bindSnapshotSelector } from '@deepseek-ai/dsh-client-test-runtime'
 import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import { en as commonEn } from '@deepseek-ai/dsh-client-locale/src/locales/en.ts'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
-import { StatsLine, contextOccupancy, deriveStats, formatDuration, formatTokens, type StatsLineProps } from '../src/client/chat/StatsLine.tsx'
+import { StatsLine, contextOccupancy, deriveStats, formatCost, formatDuration, formatTokens, priceMultiplier, sessionCost, type StatsLineProps } from '../src/client/chat/StatsLine.tsx'
 import { en, zh } from '../src/client/locales.ts'
 import { chatSnapshotFixture } from './chat-snapshot-fixture.client.ts'
 
@@ -27,7 +27,16 @@ class ResizeObserverStub {
   disconnect(): void {}
 }
 
-beforeEach(() => { vi.stubGlobal('ResizeObserver', ResizeObserverStub) })
+// Fixed instant: Thursday 2026-08-20 12:00 UTC — outside every peak window
+// (01:00–04:00, 06:00–10:00 UTC) and not a Beijing weekend, so the status-bar
+// cost line prices at the off-peak multiplier deterministically.
+const FIXED_NOW = new Date('2026-08-20T12:00:00Z')
+
+beforeEach(() => {
+  vi.useFakeTimers()
+  vi.setSystemTime(FIXED_NOW)
+  vi.stubGlobal('ResizeObserver', ResizeObserverStub)
+})
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
@@ -166,6 +175,41 @@ describe('formatters', () => {
     expect(formatDuration(45_230)).toBe('45.2s')
     expect(formatDuration(162_000)).toBe('2m42s')
   })
+
+  it('applies the peak multiplier only inside weekday peak windows', () => {
+    // Off-peak hours: 00:00 and 10:00 UTC; peak windows are 01:00–04:00 and 06:00–10:00.
+    expect(priceMultiplier(new Date('2026-08-20T00:00:00Z'))).toBe(1)
+    expect(priceMultiplier(new Date('2026-08-20T02:00:00Z'))).toBe(2)
+    expect(priceMultiplier(new Date('2026-08-20T07:00:00Z'))).toBe(2)
+    expect(priceMultiplier(new Date('2026-08-20T10:00:00Z'))).toBe(1)
+    expect(priceMultiplier(new Date('2026-08-20T12:00:00Z'))).toBe(1)
+    // Beijing weekend (UTC+8): a Saturday 02:00 UTC is 10:00 Beijing Saturday → off-peak.
+    expect(priceMultiplier(new Date('2026-08-29T02:00:00Z'))).toBe(1)
+    // Friday 22:00 UTC is Saturday 06:00 Beijing → weekend → off-peak.
+    expect(priceMultiplier(new Date('2026-08-28T22:00:00Z'))).toBe(1)
+  })
+
+  it('prices token buckets at the default model list rates', () => {
+    // deepseek-v4-flash: input miss 0.22, input hit 0.007, output 0.66 per 1M, off-peak.
+    const usage = { uncachedInputTokens: 10, outputTokens: 5, cacheReadTokens: 90, cacheWriteTokens: 0 }
+    const now = new Date('2026-08-20T12:00:00Z')
+    // (10 miss + 0 write) * 0.22 + 90 hit * 0.007 + 5 output * 0.66, over 1M.
+    expect(sessionCost(usage, now)).toBeCloseTo((2.2 + 0.63 + 3.3) / 1_000_000, 12)
+    // Peak doubles the estimate.
+    expect(sessionCost(usage, new Date('2026-08-20T02:00:00Z')))
+      .toBeCloseTo(2 * (2.2 + 0.63 + 3.3) / 1_000_000, 12)
+    // Cache writes count as cache-miss input.
+    const writes = { uncachedInputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 100 }
+    expect(sessionCost(writes, now)).toBeCloseTo(100 * 0.22 / 1_000_000, 12)
+  })
+
+  it('formats cost compactly across magnitudes', () => {
+    expect(formatCost(0)).toBe('$0.00')
+    expect(formatCost(1.2345)).toBe('$1.23')
+    expect(formatCost(0.12345)).toBe('$0.12')
+    expect(formatCost(0.0012345)).toBe('$0.0012')
+    expect(formatCost(0.000012345)).toBe('$0.000012')
+  })
 })
 
 describe('StatsLine', () => {
@@ -200,7 +244,7 @@ describe('StatsLine', () => {
     const view = render(<StatsLine {...props(source)} />)
     // No timing on the fixture: the duration group drops out whole. Tokens come
     // from the projection, so paging the window cannot change them.
-    expect(view.container.textContent).toBe('1 turns · 1 steps| Cache hit 90%| Input 100 tok · Output 5 tok')
+    expect(view.container.textContent).toBe('1 turns · 1 steps| Cache hit 90%| Input 100 tok · Output 5 tok| Cost ≈$0.000006')
     const empty = makeSource()
     const emptyView = render(<StatsLine {...props(empty.source, {
       tokenUsage: { uncachedInputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
@@ -245,7 +289,7 @@ describe('StatsLine', () => {
     expect(view.container.querySelector('[role="tooltip"]')).toBeNull()
     act(() => { vi.advanceTimersByTime(1) })
     expect(view.container.querySelector('[role="tooltip"]')?.textContent)
-      .toBe('1 turns · 1 steps | Cache hit 99.95% | Input 10K tok · Output 1 tok')
+      .toBe('1 turns · 1 steps | Cache hit 99.95% | Input 10K tok · Output 1 tok | Cost ≈$0.000072')
   })
 
   it('suppresses the tooltip while the row fits without truncation', () => {
@@ -275,7 +319,7 @@ describe('StatsLine', () => {
     const { source } = makeSource({ nodes: [timed] })
     const view = render(<StatsLine {...props(source, { tokenUsage: tokenUsage(9_995, 5) })} t={t} />)
     expect(view.container.textContent)
-      .toBe('1 轮 · 1 步| LLM 3.8s| 首 token 平均 0.8s · 20 tok/s| 缓存命中 99.95%| 输入 10K tok · 输出 1 tok')
+      .toBe('1 轮 · 1 步| LLM 3.8s| 首 token 平均 0.8s · 20 tok/s| 缓存命中 99.95%| 输入 10K tok · 输出 1 tok| 费用 ≈$0.000072')
   })
 
   it('renders without ResizeObserver support', () => {
@@ -292,7 +336,7 @@ describe('StatsLine', () => {
     })} />)
     // Context occupancy lives on the composer's ContextMeter ring, not here.
     expect(view.container.textContent)
-      .toBe('Cache hit 90%| Input 100 tok · Output 5 tok')
+      .toBe('Cache hit 90%| Input 100 tok · Output 5 tok| Cost ≈$0.000006')
   })
 
   it('computes context occupancy only when both a numerator and capacity are known', () => {
@@ -328,7 +372,7 @@ describe('StatsLine', () => {
       sessionStats: sessionStats({ turns: 10, steps: 89 }),
     })} />)
     expect(view.container.textContent)
-      .toBe('10 turns · 89 steps| Cache hit 90%| Input 100 tok · Output 5 tok')
+      .toBe('10 turns · 89 steps| Cache hit 90%| Input 100 tok · Output 5 tok| Cost ≈$0.000006')
   })
 
   it('treats a defined zero-count projection as empty, not as fallback', () => {
@@ -362,7 +406,7 @@ describe('StatsLine', () => {
       sessionStats: sessionStats({ turns: 7, steps: 44 }),
     })} />)
     expect(view.container.textContent)
-      .toBe('7 turns · 44 steps| Cache hit 90%| Input 100 tok · Output 5 tok')
+      .toBe('7 turns · 44 steps| Cache hit 90%| Input 100 tok · Output 5 tok| Cost ≈$0.000006')
   })
 
   it('renders whole-log wall times and speeds from the projection, not the loaded window', () => {
@@ -378,7 +422,7 @@ describe('StatsLine', () => {
       }),
     })} />)
     expect(view.container.textContent).toBe(
-      '200 turns · 200 steps| LLM 1m40s · Tool call 1m2s| TTFT avg 0.8s · 20 tok/s| Cache hit 90%| Input 100 tok · Output 5 tok',
+      '200 turns · 200 steps| LLM 1m40s · Tool call 1m2s| TTFT avg 0.8s · 20 tok/s| Cache hit 90%| Input 100 tok · Output 5 tok| Cost ≈$0.000006',
     )
   })
 
@@ -387,7 +431,7 @@ describe('StatsLine', () => {
     const view = render(<StatsLine {...props(source, {
       tokenUsage: { uncachedInputTokens: 0, outputTokens: 7, cacheReadTokens: 0, cacheWriteTokens: 0 },
     })} />)
-    expect(view.container.textContent).toBe('1 turns · 1 steps| Input 0 tok · Output 7 tok')
+    expect(view.container.textContent).toBe('1 turns · 1 steps| Input 0 tok · Output 7 tok| Cost ≈$0.000005')
   })
 
   it('includes cache writes in billed input and the cache-hit denominator', () => {
@@ -401,7 +445,7 @@ describe('StatsLine', () => {
       },
     })} />)
     expect(view.container.textContent)
-      .toBe('1 turns · 1 steps| Cache hit 45%| Input 200 tok · Output 7 tok')
+      .toBe('1 turns · 1 steps| Cache hit 45%| Input 200 tok · Output 7 tok| Cost ≈$0.000029')
   })
 
   it('renders ZERO times during streaming chunk frames (RFC hard acceptance)', () => {

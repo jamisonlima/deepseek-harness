@@ -90,6 +90,70 @@ export function formatTokens(n: number): string {
 }
 
 /**
+ * Official DeepSeek API list prices, USD per 1M tokens, off-peak. Peak hours
+ * (01:00–04:00 and 06:00–10:00 UTC) bill at 2×; weekends (Beijing time, UTC+8)
+ * are off-peak all day. Source: https://api-docs.deepseek.com/quick_start/pricing/
+ * The session's active model is not part of the tokenUsage projection, so the
+ * estimate prices at the default model (deepseek-v4-flash); sibling models are
+ * kept for reference.
+ */
+const DEEPSEEK_PRICES_PER_1M = {
+  'deepseek-v4-flash': { inputHit: 0.007, inputMiss: 0.22, output: 0.66 },
+  'deepseek-v4-pro': { inputHit: 0.022, inputMiss: 0.66, output: 1.98 },
+  'deepseek-v4-flash-vision-exp': { inputHit: 0.007, inputMiss: 0.22, output: 0.66 },
+} as const
+const DEFAULT_MODEL = 'deepseek-v4-flash'
+
+/**
+ * Peak/off-peak billing multiplier for an instant. Peak windows are
+ * 01:00–04:00 and 06:00–10:00 UTC; weekends in Beijing time (UTC+8) are
+ * off-peak all day (effective 2026-08-23).
+ * @param now - the instant to price against.
+ * @returns 1 (off-peak) or 2 (peak).
+ */
+export function priceMultiplier(now: Date): number {
+  const hour = now.getUTCHours()
+  const inPeakWindow = (hour >= 1 && hour < 4) || (hour >= 6 && hour < 10)
+  if (!inPeakWindow) return 1
+  const beijingDay = new Date(now.getTime() + 8 * 3_600_000).getUTCDay()
+  return beijingDay === 0 || beijingDay === 6 ? 1 : 2
+}
+
+/**
+ * Estimate the session's billed cost in USD from its token buckets at the
+ * default model's list prices, applying the instant's peak multiplier.
+ * Billing model: cache-miss input = uncached + cache-write, cache-hit input =
+ * cache-read, output = output.
+ * @param usage - the session's token-usage projection value.
+ * @param now - instant to price against (defaults to now).
+ * @returns cost in USD (0 until any token is billed).
+ */
+export function sessionCost(usage: TokenUsageProjection, now: Date = new Date()): number {
+  const price = DEEPSEEK_PRICES_PER_1M[DEFAULT_MODEL]
+  const multiplier = priceMultiplier(now)
+  const inputMiss = usage.uncachedInputTokens + usage.cacheWriteTokens
+  const inputHit = usage.cacheReadTokens
+  return (
+    (inputMiss * price.inputMiss + inputHit * price.inputHit + usage.outputTokens * price.output)
+    / 1_000_000
+    * multiplier
+  )
+}
+
+/**
+ * Compact USD: $0.00 for zero, two decimals from a cent up, four decimals
+ * between a tenth of a cent and a cent, six decimals below that.
+ * @param cost - cost in USD.
+ * @returns display string.
+ */
+export function formatCost(cost: number): string {
+  if (cost === 0) return '$0.00'
+  if (cost >= 0.01) return `$${cost.toFixed(2)}`
+  if (cost >= 0.0001) return `$${cost.toFixed(4)}`
+  return `$${cost.toFixed(6)}`
+}
+
+/**
  * Compact duration: 45.2s under a minute, 2m42s from there on.
  * @param ms - duration in milliseconds.
  * @returns display string.
@@ -250,6 +314,7 @@ export const StatsLine = memo(function StatsLine({ useSession, useProjection, t 
       input: formatTokens(billedInputTokens(usage)),
       output: formatTokens(usage.outputTokens),
     }))
+    groups.push(t('stats.cost', { cost: formatCost(sessionCost(usage)) }))
   }
   const line = groups.join(' | ')
   // The row elides with ellipsis when overlong; a delayed hover tooltip carries
